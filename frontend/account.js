@@ -5,6 +5,7 @@ export function mount(context) {
   style.replaceSync(`
     .codex-account-card { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--hairline); border-radius: var(--radius-sm); }
     .codex-account-card h3 { margin: 0; font-size: 14px; }
+    .codex-account-card + .provider-models-section { flex-basis: 0; }
     .codex-card-heading, .codex-quota-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
     .codex-quota-windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
     .codex-quota-window { display: grid; gap: 6px; font-size: 13px; }
@@ -47,10 +48,12 @@ export function mount(context) {
     const profiles = read("profiles") || [];
     const next = JSON.stringify(profiles);
     if (snapshot !== next) { snapshot = next; apply({ values: { profiles } }); }
+    else for (const panel of panels.values()) panel.refreshUsages?.();
   }
   update();
   return {
     element: root, update,
+    updateContributions() { for (const panel of panels.values()) panel.refreshUsages?.(); },
     cancel: () => Promise.all([...panels.values()].map(panel => panel.cancel())),
     contributions: () => ({
       modelServicePresets: [{ id: "sakura.model.codex", label: "OpenAI Official", iconName: "openai",
@@ -84,14 +87,14 @@ export function mount(context) {
 }
 
 function createAccountPanel(context, initial, apply) {
-  const { document, window, action, signal, isCurrent, onError, createIcon,
-    enhanceSelect, refreshSelect, closeSelects } = context;
+  const { document, window, action, signal, isCurrent, onError, notify, createIcon,
+    getModelSlots = () => [], confirmAction, providerModels, enhanceSelect, refreshSelect, closeSelects } = context;
   const node = (tag, className = "", text = "") => {
     const element = document.createElement(tag);
     element.className = className; element.textContent = text; return element;
   };
   const panel = node("div", "provider-account");
-  const heading = node("h2", "provider-account-title");
+  const heading = node("h2", providerModels ? "provider-detail-identity provider-detail-title" : "provider-account-title");
   const title = node("span"); heading.append(createIcon(document, "openai"), title);
   const nameRow = node("div", "form-row");
   const label = node("label", "", "名称");
@@ -100,7 +103,8 @@ function createAccountPanel(context, initial, apply) {
   name.value = initial.label;
   nameRow.append(label, name);
   const accountLabel = node("p", "provider-account-identity");
-  const hint = node("p", "detail-desc");
+  const hint = providerModels ? null : node("p", "detail-desc");
+
   const status = node("p", "detail-desc codex-operation-message"); status.setAttribute("role", "status");
   const reply = node("pre", "codex-test-reply");
   const feedback = node("div", "codex-feedback");
@@ -108,24 +112,22 @@ function createAccountPanel(context, initial, apply) {
   const codeSection = node("div", "provider-login");
   const codeRow = node("div", "provider-login-code");
   const loginCode = node("code"); loginCode.setAttribute("aria-label", "登录代码");
-  const actions = node("div", "detail-actions");
+  const actions = node("div", providerModels ? "provider-head-actions" : "detail-actions");
   const usageCard = node("section", "codex-account-card");
   usageCard.setAttribute("aria-label", "账号额度");
   const usageHeading = node("div", "codex-card-heading");
   const usageWindows = node("div", "codex-quota-windows");
   const usageUpdated = node("p", "detail-desc codex-usage-updated");
-  const testCard = node("section", "codex-account-card");
-  const testControls = node("div", "codex-test-controls");
-  const testHint = node("p", "detail-desc", "发送一条简短请求，会使用账号额度，不更改对话设置。");
-  const testModel = node("select"); testModel.setAttribute("aria-label", "测试使用的模型");
+  const testCard = providerModels ? node("div", "codex-feedback") : node("section", "codex-account-card");
+  const testHint = providerModels ? null : node("p", "detail-desc", "发送一条简短请求，会使用账号额度，不更改对话设置。");
   let state = initial;
   let pending = null;
   let revision = 0;
   let busy = false;
   let disposed = false;
-  let modelSnapshot = "";
+  let outcome = null;
   let usageSnapshot = "";
-  const messages = { login: "正在申请登录代码…", sync_models: "正在获取全部可用模型…", usage: "正在获取账号额度…", test_connection: "正在测试模型…" };
+  const messages = { login: "正在申请登录代码…", sync_models: "正在获取全部可用模型…", usage: "正在获取账号额度…", test_connection: providerModels ? "" : "正在测试模型…" };
   const current = () => !disposed && !signal.aborted && isCurrent();
   const report = error => { if (current()) onError(error); };
   const invoke = (id, values = {}) => action(id, { operationRequest: { profileId: state.profileId, ...values } });
@@ -136,10 +138,17 @@ function createAccountPanel(context, initial, apply) {
   };
   const login = button("登录 ChatGPT", () => pending ? cancel() : start("login"), "primary-button");
   const logout = button("退出登录", () => mutate("logout"));
-  const remove = button("删除模型服务", () => mutate("remove"), "danger-button");
+  const remove = button("删除模型服务", async () => {
+    if (confirmAction && !await confirmAction(`确定删除「${state.label}」吗？`)) return;
+    if (current()) await mutate("remove");
+  }, "danger-button");
   const refreshModels = button("刷新模型", () => pending?.operation === "sync_models" ? cancel() : start("sync_models"));
   const refreshUsage = button("刷新额度", () => pending?.operation === "usage" ? cancel() : start("usage"), "secondary-button compact-button");
-  const testModelButton = button("测试模型", () => pending?.operation === "test_connection" ? cancel() : start("test_connection", { modelId: testModel.value }));
+  const modelList = providerModels?.createProviderModelList({ document, onError, cancel: () => cancel().catch(report),
+    getUsages: id => getModelSlots().filter(({ selection }) => selection.serviceKey === "sakura.model.codex"
+      && selection.profileId === state.profileId && selection.modelId === id).map(slot => slot.label),
+    test: id => start("test_connection", { modelId: id }).catch(report),
+  });
   const copyDetails = button("复制详情", async () => {
     const ticket = revision;
     await window.navigator.clipboard.writeText([status.textContent, reply.textContent].filter(Boolean).join("\n\n"));
@@ -152,13 +161,6 @@ function createAccountPanel(context, initial, apply) {
     if (current() && loginCode.textContent === code) copy.textContent = "已复制";
   }, "secondary-button compact-button");
   copy.setAttribute("aria-label", "复制代码");
-  testModel.addEventListener("change", () => {
-    if (pending?.operation === "test_connection") {
-      void cancel().catch(report);
-    } else if (state.operationResult?.operation === "test_connection") {
-      state = { ...state, operationResult: {} }; render();
-    }
-  });
   name.addEventListener("change", async () => {
     const value = name.value;
     const ticket = revision;
@@ -169,15 +171,65 @@ function createAccountPanel(context, initial, apply) {
   });
   codeRow.append(loginCode, copy);
   codeSection.append(node("p", "detail-desc", "复制代码，在浏览器中完成登录。"), codeRow, open);
-  actions.append(login, refreshModels, logout, remove);
+  actions.append(login, refreshModels, logout);
   usageHeading.append(node("h3", "", "账号额度"), refreshUsage);
   usageCard.append(usageHeading, usageWindows, usageUpdated);
-  testControls.append(testModel, testModelButton);
-  testCard.append(node("h3", "", "测试模型"), testControls, testHint);
   feedback.append(status, reply, copyDetails);
   generalFeedback.append(feedback);
-  panel.append(heading, nameRow, accountLabel, hint, generalFeedback, codeSection, usageCard, testCard, actions);
-  enhanceSelect(testModel);
+
+  let updateModels;
+  if (modelList) {
+    const head = node("header", "provider-detail-head");
+    head.append(heading, actions);
+    const form = node("div", "provider-form");
+    const accountRow = node("div", "form-row");
+    accountRow.append(node("span", "setting-title", "账号"), accountLabel);
+    form.append(nameRow, accountRow);
+    const foot = node("footer", "provider-detail-foot");
+    foot.append(remove);
+    panel.append(head, form, generalFeedback, codeSection, usageCard, modelList.element, testCard, foot);
+    updateModels = (testing, blocked) => {
+      modelList.element.hidden = !state.account.loggedIn;
+      modelList.update(state.models.map(model => model.modelId), { testing, blocked, outcome });
+    };
+  } else {
+    // Sakura 1.3.6 和 1.4.0 沿用下拉框及底部账号操作区。
+    const testControls = node("div", "codex-test-controls");
+    const testModel = node("select");
+    testModel.setAttribute("aria-label", "测试使用的模型");
+    const testModelButton = button("测试模型", () => pending?.operation === "test_connection"
+      ? cancel() : start("test_connection", { modelId: testModel.value }));
+    testControls.append(testModel, testModelButton);
+    testCard.append(node("h3", "", "测试模型"), testControls, testHint);
+    actions.append(remove);
+    panel.append(heading, nameRow, accountLabel, hint, generalFeedback, codeSection, usageCard, testCard, actions);
+    enhanceSelect(testModel);
+    testModel.addEventListener("change", () => {
+      if (pending?.operation === "test_connection") {
+        void cancel().catch(report);
+      } else if (state.operationResult?.operation === "test_connection") {
+        state = { ...state, operationResult: {} }; render();
+      }
+    });
+    let modelSnapshot = "";
+    updateModels = (testing, blocked) => {
+      testModelButton.textContent = testing ? "取消测试" : "测试模型";
+      testModelButton.disabled = blocked || !state.models.length;
+      const nextModels = JSON.stringify(state.models);
+      if (modelSnapshot !== nextModels) {
+        modelSnapshot = nextModels;
+        const selected = testModel.value;
+        testModel.replaceChildren();
+        for (const model of state.models) {
+          const option = node("option", "", model.label || model.modelId); option.value = model.modelId; testModel.append(option);
+        }
+        if (!state.models.length) testModel.append(node("option", "", "暂无可用模型"));
+        testModel.value = state.models.some(model => model.modelId === selected) ? selected : state.models[0]?.modelId || "";
+      }
+      testModel.disabled = !state.models.length;
+      refreshSelect(testModel);
+    };
+  }
 
   const dateText = timestamp => new Date(timestamp * 1000).toLocaleString("zh-CN", {
     month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
@@ -222,9 +274,9 @@ function createAccountPanel(context, initial, apply) {
     const blockingOperation = pending?.operation === "usage" ? null : pending?.operation;
     panel.setAttribute("aria-busy", String(Boolean(pending) || busy));
     title.textContent = state.label;
-    accountLabel.hidden = !loggedIn;
-    accountLabel.textContent = [state.account.email || "已登录 ChatGPT", state.account.plan].filter(Boolean).join(" · ");
-    hint.textContent = loggedIn
+    accountLabel.hidden = !modelList && !loggedIn;
+    accountLabel.textContent = loggedIn ? [state.account.email || "已登录 ChatGPT", state.account.plan].filter(Boolean).join(" · ") : "未登录";
+    if (hint) hint.textContent = loggedIn
       ? (state.models.length ? "已自动添加 " + state.models.length + " 个模型。到“模型”页选择对话模型即可使用。" : "登录已完成，模型同步后即可在“模型”页选用。")
       : "登录后自动添加全部可用模型，再到“模型”页选择对话模型。";
     codeSection.hidden = !pending || !result.userCode;
@@ -252,24 +304,12 @@ function createAccountPanel(context, initial, apply) {
     refreshModels.hidden = !loggedIn;
     refreshModels.textContent = pending?.operation === "sync_models" ? "取消刷新" : "刷新模型";
     refreshUsage.textContent = pending?.operation === "usage" ? "取消刷新" : "刷新额度";
-    testModelButton.textContent = pending?.operation === "test_connection" ? "取消测试" : "测试模型";
     refreshModels.disabled = busy || Boolean(blockingOperation && blockingOperation !== "sync_models");
     refreshUsage.disabled = busy || Boolean(blockingOperation);
-    testModelButton.disabled = busy || !state.models.length || Boolean(blockingOperation && blockingOperation !== "test_connection");
-    usageCard.hidden = testCard.hidden = !loggedIn;
-    const nextModels = JSON.stringify(state.models);
-    if (modelSnapshot !== nextModels) {
-      modelSnapshot = nextModels;
-      const selected = testModel.value;
-      testModel.replaceChildren();
-      for (const model of state.models) {
-        const option = node("option", "", model.label || model.modelId); option.value = model.modelId; testModel.append(option);
-      }
-      if (!state.models.length) testModel.append(node("option", "", "暂无可用模型"));
-      testModel.value = state.models.some(model => model.modelId === selected) ? selected : state.models[0]?.modelId || "";
-    }
-    testModel.disabled = !state.models.length;
-    refreshSelect(testModel);
+    usageCard.hidden = !loggedIn;
+    testCard.hidden = !loggedIn || Boolean(modelList && (target !== testCard || feedback.hidden || pending));
+    updateModels(pending?.operation === "test_connection" ? pending.modelId : "",
+      busy || Boolean(blockingOperation && blockingOperation !== "test_connection"));
     renderUsage();
   }
 
@@ -284,7 +324,9 @@ function createAccountPanel(context, initial, apply) {
   }
 
   async function cancel() {
-    closeSelects(panel);
+    if (modelList) modelList.reset();
+    else closeSelects(panel);
+    outcome = null;
     const previous = pending;
     pending = null; revision++;
     state = { ...state, operationResult: {} };
@@ -297,6 +339,7 @@ function createAccountPanel(context, initial, apply) {
     if (pending) void cancel().catch(report);
     const request = { ...values, operation, requestId: window.crypto.randomUUID() };
     pending = request;
+    if (operation === "test_connection") outcome = null;
     const ticket = ++revision;
     let opened = false;
     let terminal = false;
@@ -319,6 +362,9 @@ function createAccountPanel(context, initial, apply) {
             report(new Error(value.message, { cause: value }));
           }
           loggedIn = operation === "login" && value.state === "completed";
+          if (terminal && operation === "test_connection" && value.state !== "cancelled") {
+            outcome = { id: request.modelId, error: value.state === "failed" ? new Error(value.message, { cause: value }) : null };
+          }
           if (terminal) break;
         }
         await new Promise(resolve => window.setTimeout(resolve, 250));
@@ -328,6 +374,7 @@ function createAccountPanel(context, initial, apply) {
     } catch (error) {
       if (current() && ticket === revision) {
         state = { ...state, operationResult: { ...state.operationResult, operation, state: "failed", message: error.message } };
+        if (operation === "test_connection") outcome = { id: request.modelId, error };
         if (operation === "login" || operation === "sync_models") report(error);
       }
     } finally {
@@ -335,7 +382,10 @@ function createAccountPanel(context, initial, apply) {
         pending = null;
         if (current()) {
           render();
-          if (operation === "test_connection" && terminal) feedback.scrollIntoView({ block: "nearest" });
+          if (operation === "test_connection" && outcome) {
+            if (modelList) providerModels.notifyModelTestResult(notify, outcome.error);
+            else if (terminal) feedback.scrollIntoView({ block: "nearest" });
+          }
         }
         if (!terminal) await invoke("cancel", request).catch(report);
         if (loggedIn && current() && ticket === revision) await start("usage");
@@ -345,7 +395,7 @@ function createAccountPanel(context, initial, apply) {
 
   render();
   return {
-    element: panel, cancel, value: () => state,
+    element: panel, cancel, refreshUsages: modelList?.refreshUsages, value: () => state,
     update(value) {
       if (name.value === state.label) name.value = value.label;
       state = value; render();
@@ -358,6 +408,6 @@ function createAccountPanel(context, initial, apply) {
         if (state.account.loggedIn && !state.usage) await start("usage");
       }
     },
-    dispose() { disposed = true; void cancel().catch(report); panel.remove(); },
+    dispose() { disposed = true; void cancel().catch(report); modelList?.dispose(); panel.remove(); },
   };
 }
