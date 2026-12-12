@@ -48,11 +48,14 @@ Python 依赖见 [requirements.txt](requirements.txt)，由 Sakura 安装：`ope
 ```powershell
 $env:SAKURA_SOURCE = 'D:\Project\sakura'
 & "$env:SAKURA_SOURCE\runtime\python.exe" -m pytest -q tests
+node --test tests/account.test.mjs
 & "$env:SAKURA_SOURCE\runtime\python.exe" tools/build.py
 & "$env:SAKURA_SOURCE\runtime\python.exe" tools/verify_host.py --sakura "$env:SAKURA_SOURCE"
 ```
 
 macOS / Linux 使用 `SAKURA_SOURCE=/path/to/sakura /path/to/sakura/runtime/bin/python -m pytest -q tests`。测试覆盖设备码登录、令牌续期、多账号隔离、自动同步、取消重试和流式响应，使用模拟 HTTP，不连接真实账号。
+
+前端测试使用 Node.js 22 和 Sakura 主分支的设置页组件。在 macOS / Linux 上运行 `SAKURA_SOURCE=/path/to/sakura node --test tests/account.test.mjs`，覆盖账号切换、模型列表、旧版下拉框和取消操作。
 
 构建结果位于 `dist`，安装包只包含插件源码、默认配置、依赖声明和许可证，不包含本机账号、测试数据或开发缓存。
 `verify_host.py` 在临时用户目录安装 ZIP 与依赖，验证实际插件进程中的模型服务注册、连接添加与删除、停用回收，不连接真实账号。
